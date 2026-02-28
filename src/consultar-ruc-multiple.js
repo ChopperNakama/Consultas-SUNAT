@@ -1,26 +1,66 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import readline from "node:readline/promises";
 import { chromium } from "playwright";
 
 const SUNAT_MULTI_RUC_URL =
   "https://e-consultaruc.sunat.gob.pe/cl-ti-itmrconsruc/FrameCriterioBusquedaWeb.jsp";
 const HEADLESS = process.env.HEADLESS === "true";
 
-function normalizeRuc(args) {
-  const [value] = args.map((item) => item.trim()).filter(Boolean);
+async function promptForRucs() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
 
-  if (!value) {
+  try {
+    console.log("Consultar uno o varios RUC");
+    console.log("1. Un RUC");
+    console.log("2. Varios RUC");
+
+    const option = (await rl.question("Escoge una opcion (1 o 2): ")).trim();
+
+    if (option === "1") {
+      const ruc = (await rl.question("Ingresa el RUC: ")).trim();
+      return [ruc];
+    }
+
+    if (option === "2") {
+      const values = await rl.question(
+        "Ingresa los RUC separados por coma o espacio: ",
+      );
+      return values
+        .split(/[,\s]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+
+    throw new Error("Opcion invalida. Debes escoger 1 o 2.");
+  } finally {
+    rl.close();
+  }
+}
+
+function normalizeRucs(args) {
+  const values = args
+    .flatMap((item) => item.split(","))
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+  if (values.length === 0) {
     throw new Error(
-      "Debes indicar un RUC. Ejemplo: npm run consultar:ruc -- 20100070970",
+      "Debes indicar al menos un RUC. Ejemplo: npm run consultar:ruc -- 20100070970 20600055501",
     );
   }
 
-  if (!/^\d{11}$/.test(value)) {
-    throw new Error(`RUC invalido: ${value}`);
+  for (const value of values) {
+    if (!/^\d{11}$/.test(value)) {
+      throw new Error(`RUC invalido: ${value}`);
+    }
   }
 
-  return value;
+  return [...new Set(values)];
 }
 
 async function ensureDir(dirPath) {
@@ -41,10 +81,67 @@ async function findVisibleLocator(candidates) {
   throw new Error("No se encontro un campo de entrada visible para el RUC.");
 }
 
+async function prepareSearchPage(page) {
+  await page.goto(SUNAT_MULTI_RUC_URL, {
+    waitUntil: "domcontentloaded",
+    timeout: 60000,
+  });
+
+  await page.waitForLoadState("networkidle", { timeout: 60000 }).catch(() => {});
+
+  const rucOption = await findVisibleLocator([
+    page.locator("#btnPorRuc"),
+    page.getByRole("button", { name: /^por ruc$/i }),
+    page.locator('button:has-text("Por RUC")'),
+  ]);
+  await rucOption.click();
+
+  const input = await findVisibleLocator([
+    page.locator("#txtRuc"),
+    page.getByLabel(/^ruc$/i),
+    page.getByPlaceholder(/ingrese\s*ruc/i),
+    page.locator('input[name*="ruc" i]'),
+    page.locator('input[name="search1"]'),
+    page.locator('input[id*="ruc" i]'),
+    page.locator('input[type="tel"]'),
+    page.locator('input[placeholder*="RUC" i]'),
+    page.locator('input[maxlength="11"]'),
+    page.locator('input[type="text"]'),
+    page.locator("input"),
+  ]);
+
+  const submitButton = await findVisibleLocator([
+    page.locator("#btnAceptar"),
+    page.getByRole("button", { name: /buscar/i }),
+    page.getByRole("button", { name: /^enviar$/i }),
+    page.locator('input[type="submit"][value*="Buscar" i]'),
+    page.locator('input[type="button"][value*="Buscar" i]'),
+    page.locator('input[type="button"][value="Enviar"]'),
+    page.locator('button:has-text("Buscar")'),
+    page.locator('button:has-text("Enviar")'),
+  ]);
+
+  return { input, submitButton };
+}
+
+async function saveResult(page, outputDir, timestamp, ruc) {
+  const htmlPath = path.join(outputDir, `${timestamp}-${ruc}.html`);
+  const pngPath = path.join(outputDir, `${timestamp}-${ruc}.png`);
+
+  await fs.writeFile(htmlPath, await page.content(), "utf8");
+  await page.screenshot({ path: pngPath, fullPage: true });
+
+  return { html: htmlPath, screenshot: pngPath };
+}
+
 async function run() {
-  const ruc = normalizeRuc(process.argv.slice(2));
+  const cliArgs = process.argv.slice(2);
+  const rucs = normalizeRucs(
+    cliArgs.length > 0 ? cliArgs : await promptForRucs(),
+  );
   const timestamp = new Date().toISOString().replaceAll(":", "-");
   const outputDir = path.resolve("output");
+  const results = [];
   let page;
 
   await ensureDir(outputDir);
@@ -60,58 +157,21 @@ async function run() {
   page = await context.newPage();
 
   try {
-    await page.goto(SUNAT_MULTI_RUC_URL, {
-      waitUntil: "domcontentloaded",
-      timeout: 60000,
-    });
+    for (const ruc of rucs) {
+      const { input, submitButton } = await prepareSearchPage(page);
 
-    await page.waitForLoadState("networkidle", { timeout: 60000 }).catch(() => {});
+      await input.fill(ruc);
+      await input.press("Tab").catch(() => {});
+      await submitButton.click();
+      await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => {});
 
-    const rucOption = await findVisibleLocator([
-      page.locator("#btnPorRuc"),
-      page.getByRole("button", { name: /^por ruc$/i }),
-      page.locator('button:has-text("Por RUC")'),
-    ]);
-    await rucOption.click();
+      results.push({
+        ruc,
+        ...(await saveResult(page, outputDir, timestamp, ruc)),
+      });
+    }
 
-    const input = await findVisibleLocator([
-      page.locator("#txtRuc"),
-      page.getByLabel(/^ruc$/i),
-      page.getByPlaceholder(/ingrese\s*ruc/i),
-      page.locator('input[name*="ruc" i]'),
-      page.locator('input[name="search1"]'),
-      page.locator('input[id*="ruc" i]'),
-      page.locator('input[type="tel"]'),
-      page.locator('input[placeholder*="RUC" i]'),
-      page.locator('input[maxlength="11"]'),
-      page.locator('input[type="text"]'),
-      page.locator("input"),
-    ]);
-
-    const submitButton = await findVisibleLocator([
-      page.locator("#btnAceptar"),
-      page.getByRole("button", { name: /buscar/i }),
-      page.getByRole("button", { name: /^enviar$/i }),
-      page.locator('input[type="submit"][value*="Buscar" i]'),
-      page.locator('input[type="button"][value*="Buscar" i]'),
-      page.locator('input[type="button"][value="Enviar"]'),
-      page.locator('button:has-text("Buscar")'),
-      page.locator('button:has-text("Enviar")'),
-    ]);
-
-    await input.fill(ruc);
-    await input.press("Tab").catch(() => {});
-
-    await submitButton.click();
-    await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => {});
-
-    const htmlPath = path.join(outputDir, `${timestamp}-${ruc}.html`);
-    const pngPath = path.join(outputDir, `${timestamp}-${ruc}.png`);
-
-    await fs.writeFile(htmlPath, await page.content(), "utf8");
-    await page.screenshot({ path: pngPath, fullPage: true });
-
-    console.log(JSON.stringify({ ok: true, ruc, html: htmlPath, screenshot: pngPath }, null, 2));
+    console.log(JSON.stringify({ ok: true, total: results.length, resultados: results }, null, 2));
   } catch (error) {
     const screenshotPath = path.join(outputDir, `${timestamp}-error.png`);
 
