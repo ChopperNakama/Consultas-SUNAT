@@ -1,0 +1,13 @@
+{
+  "name": "automatizar-sunat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Base para automatizar consultas publicas de SUNAT",
+  "scripts": {
+    "consultar:ruc": "node src/consultar-ruc-multiple.js"
+  },
+  "dependencies": {
+    "playwright": "^1.53.0"
+  }
+}
